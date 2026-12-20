@@ -84,6 +84,14 @@ docker volume create rei-bench-bun-cache 2>/dev/null || true
 # first use and cached thereafter, exactly like the existing bun-cache volume above.
 docker volume create rei-node-modules-linux 2>/dev/null || true
 
+# -t needs a terminal: a run launched from a script or in the background has none, and docker
+# refuses to start ("the input device is not a TTY").
+TTY_ARGS="-i"
+[ -t 0 ] && [ -t 1 ] && TTY_ARGS="-it"
+
+# Node for the harness and REI inside the container (see the setup step below).
+NODE_VERSION="${NODE_VERSION:-v24.15.0}"
+
 # Collect env file args
 ENV_ARGS=""
 if [ -f "$REI_DIR/.env" ]; then
@@ -112,6 +120,11 @@ DOCKER_NETWORK_ARGS="--network host"
 LOCAL_PROVIDER_ENV_ARGS=""
 if [ "$(uname -s)" = "Darwin" ]; then
   DOCKER_NETWORK_ARGS="--add-host=host.docker.internal:host-gateway"
+  # Splash serves only the names it was started with, and its app always passes the Mac's own
+  # mDNS name (--allowed-host=<name>.local), never host.docker.internal: it answers 403 to that.
+  # Mapping the Mac's name to the host lets the container call Splash by a name it accepts.
+  MAC_HOST="$(scutil --get LocalHostName 2>/dev/null | tr 'A-Z' 'a-z').local"
+  [ "$MAC_HOST" != ".local" ] && DOCKER_NETWORK_ARGS="$DOCKER_NETWORK_ARGS --add-host=${MAC_HOST}:host-gateway"
   default_local_provider_env() {
     local var="$1" default="$2"
     if [ -n "${!var:-}" ]; then return; fi
@@ -165,7 +178,7 @@ FAILED=0
 # Determine results directory on the host to check for cached results.
 # --print-output-dir emits the path last, but banners (e.g. the telemetry notice)
 # may precede it on stdout, so keep only the final line.
-RESULTS_DIR=$(bun run src/index.ts --print-output-dir "$TARGET" $EXTRA_ARGS 2>/dev/null | tail -1 | tr -d '\r' || true)
+RESULTS_DIR=$(node src/index.ts --print-output-dir "$TARGET" $EXTRA_ARGS 2>/dev/null | tail -1 | tr -d '\r' || true)
 
 echo "========================================================"
 echo "[INFO] SWE-bench Runner — $TOTAL tasks queued"
@@ -206,7 +219,7 @@ for task_file in "${TASK_FILES[@]}"; do
 
     # Run container and tee output to a temp file so we can extract the results dir
     LOGFILE=$(mktemp /tmp/rei-bench-log.XXXXXX)
-    docker run --init -it --rm --platform linux/amd64 $DOCKER_NETWORK_ARGS \
+    docker run --init $TTY_ARGS --rm --platform linux/amd64 $DOCKER_NETWORK_ARGS \
       $ENV_ARGS $LOCAL_PROVIDER_ENV_ARGS \
       -v "$REI_BENCH_DIR:/rei-bench:z" \
       -v "$REI_DIR:/rei:z" \
@@ -224,6 +237,17 @@ for task_file in "${TASK_FILES[@]}"; do
           echo '[SETUP] bun installed.'
         fi
         export PATH=/root/.bun/bin:\$PATH
+
+        # REI is a Node program. Run under Bun, a pipeline stage it had finished was never reaped
+        # (find left <defunct>), REI's command timeout never fired, and a task hung for 20 minutes;
+        # the model also found no real \`node\` to verify with. Node is cached in the bun volume.
+        NODE_DIR=/root/.bun/node-$NODE_VERSION
+        if [ ! -x \$NODE_DIR/bin/node ]; then
+          echo '[SETUP] Installing Node $NODE_VERSION...'
+          mkdir -p \$NODE_DIR
+          curl -fsSL https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-x64.tar.gz | tar -xz -C \$NODE_DIR --strip-components=1
+        fi
+        export PATH=\$NODE_DIR/bin:\$PATH
 
         # Ensure unzip is available (bun cache might exist from a previous run but unzip might not be in this container)
         which unzip >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1; }
@@ -246,7 +270,7 @@ for task_file in "${TASK_FILES[@]}"; do
 
         # Run the benchmark
         RC=0
-        bun run src/index.ts $REL_TASK_FILE $EXTRA_ARGS || RC=\$?
+        node src/index.ts $REL_TASK_FILE $EXTRA_ARGS || RC=\$?
 
         # The container runs as root, so everything it writes into the bind-mounted
         # results dir lands root-owned and the host-side steps below (attempt renames,
