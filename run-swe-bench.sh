@@ -289,6 +289,9 @@ for task_file in "${TASK_FILES[@]}"; do
         source /opt/miniconda3/etc/profile.d/conda.sh
         conda activate testbed
 
+        # The image's clone holds the upstream fix in newer commits (see the script).
+        bash /rei-bench/scripts/strip-future-history.sh /testbed || exit 1
+
         # Run the benchmark
         RC=0
         node src/index.ts $REL_TASK_FILE $EXTRA_ARGS || RC=\$?
@@ -320,6 +323,11 @@ for task_file in "${TASK_FILES[@]}"; do
     if [ -n "$RESULTS_DIR" ]; then
       mv "$RESULTS_DIR/results-${TASK_ID}.json" "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || true
       mv "$RESULTS_DIR/transcript-${TASK_ID}.json" "$RESULTS_DIR/transcript-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || true
+
+      # Score the attempt as SWE-bench does, in a fresh container (see scripts/swe-eval.sh).
+      if [ -f "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" ]; then
+        bash "$REI_BENCH_DIR/scripts/swe-eval.sh" "$task_file" "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" || true
+      fi
 
       # Check if this attempt succeeded
       JUDGE_SCORE=$(python3 -c "import json, sys; r=json.load(open(sys.argv[1], 'r')); print(r.get('judgeScore', 0))" "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || echo "0")
