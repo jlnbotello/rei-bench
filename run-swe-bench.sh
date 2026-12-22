@@ -289,6 +289,9 @@ for task_file in "${TASK_FILES[@]}"; do
         source /opt/miniconda3/etc/profile.d/conda.sh
         conda activate testbed
 
+        # The image's clone holds the upstream fix in newer commits (see the script).
+        bash /rei-bench/scripts/strip-future-history.sh /testbed || exit 1
+
         # Run the benchmark
         RC=0
         node src/index.ts $REL_TASK_FILE $EXTRA_ARGS || RC=\$?
