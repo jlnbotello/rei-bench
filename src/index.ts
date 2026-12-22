@@ -412,11 +412,15 @@ ${task.prompt}`;
       }
     }
 
-    console.log(`[INFO] Running LLM judge...`);
-    // The judge is independent of the rei agent (Gemini via pi-ai). There is no
-    // agent-side fallback model anymore, so the judge flags are required.
+    // The judge is optional. Without --judge-provider/--judge-model the official tests decide, which
+    // is how SWE-bench itself scores "resolved": FAIL_TO_PASS passing, nothing else.
     const judgeModel = judgeModelReq;
-    if (!judgeModel) throw new Error("Judge model not found — pass --judge-provider <provider> --judge-model <model-id>");
+    let score = testExitCode === 0 ? 1 : 0;
+    let rationale = testExitCode === null
+      ? "No judge and no tests: nothing scored this task"
+      : `No judge: scored by the tests (exit code ${testExitCode})`;
+    if (judgeModel) {
+    console.log(`[INFO] Running LLM judge...`);
     const auth = await modelRegistry.getApiKeyAndHeaders(judgeModel);
     if (!auth.ok) throw new Error("Judge auth failed: " + auth.error);
 
@@ -492,8 +496,7 @@ ${testResultsSection}
     }
     console.log("[DEBUG] Raw judge output:", judgeOutput);
 
-    let score = 0;
-    let rationale = "Failed to parse judge output";
+    rationale = "Failed to parse judge output";
     try {
       const jsonStr = judgeOutput.match(/\{[\s\S]*\}/)?.[0] || judgeOutput;
       const parsed = JSON.parse(jsonStr);
@@ -502,6 +505,7 @@ ${testResultsSection}
     } catch (e) {
       console.error("[ERROR] Failed to parse judge JSON", e);
       rationale = judgeOutput;
+    }
     }
 
     // The judge now provides the final score, taking test results into account but allowed to override them.
@@ -514,6 +518,7 @@ ${testResultsSection}
       testOutput,
       judgeScore: finalScore,
       judgeRationale: rationale,
+      resolved: testExitCode === 0,
     };
     if (isSweContainer) {
       result.sweContainerTest = true;
@@ -631,6 +636,9 @@ async function main() {
     gemini: "GEMINI_MODEL_AGENT",
     huggingface: "HF_MODEL_AGENT",
     llmstudio: "LLM_STUDIO_MODEL_AGENT",
+    "openai-compat": "OPENAI_COMPAT_MODEL_AGENT",
+    omlx: "OMLX_MODEL_AGENT",
+    mtplx: "MTPLX_MODEL_AGENT",
   };
   if (values.model) {
     const envVar = AGENT_MODEL_ENV[provider];

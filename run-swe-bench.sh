@@ -84,6 +84,14 @@ docker volume create rei-bench-bun-cache 2>/dev/null || true
 # first use and cached thereafter, exactly like the existing bun-cache volume above.
 docker volume create rei-node-modules-linux 2>/dev/null || true
 
+# -t needs a terminal: a run launched from a script or in the background has none, and docker
+# refuses to start ("the input device is not a TTY").
+TTY_ARGS="-i"
+[ -t 0 ] && [ -t 1 ] && TTY_ARGS="-it"
+
+# Node for the harness and REI inside the container (see the setup step below).
+NODE_VERSION="${NODE_VERSION:-v24.15.0}"
+
 # Collect env file args
 ENV_ARGS=""
 if [ -f "$REI_DIR/.env" ]; then
@@ -112,6 +120,13 @@ DOCKER_NETWORK_ARGS="--network host"
 LOCAL_PROVIDER_ENV_ARGS=""
 if [ "$(uname -s)" = "Darwin" ]; then
   DOCKER_NETWORK_ARGS="--add-host=host.docker.internal:host-gateway"
+  # Splash serves only the names it was started with, and its app always passes the Mac's own
+  # mDNS name (--allowed-host=<name>.local), never host.docker.internal: it answers 403 to that.
+  # Mapping the Mac's name to the host lets the container call Splash by a name it accepts.
+  MAC_HOST="$(scutil --get LocalHostName 2>/dev/null | tr 'A-Z' 'a-z').local"
+  [ "$MAC_HOST" != ".local" ] && DOCKER_NETWORK_ARGS="$DOCKER_NETWORK_ARGS --add-host=${MAC_HOST}:host-gateway"
+  # Without internet by default (see scripts/offline-network.sh); BENCH_ALLOW_INTERNET=1 opts out.
+  [ "${BENCH_ALLOW_INTERNET:-0}" != "1" ] && OFFLINE=1
   default_local_provider_env() {
     local var="$1" default="$2"
     if [ -n "${!var:-}" ]; then return; fi
@@ -162,10 +177,66 @@ COUNT=0
 PASSED=0
 FAILED=0
 
+VOLUME_ARGS="-v $REI_BENCH_DIR:/rei-bench:z -v $REI_DIR:/rei:z \
+  -v rei-node-modules-linux:/rei/node_modules -v rei-bench-bun-cache:/root/.bun"
+
+# Installs what the harness needs into the cached volumes. Only the first run downloads anything;
+# later runs find it all cached and need no network, which is what lets the tasks run offline.
+SETUP_SCRIPT="
+  set -e
+
+  # Install bun (cached after first run via volume). Its installer is the only step that needs
+  # unzip, so unzip is installed here and not on every run: apt-get would fail offline.
+  if [ ! -f /root/.bun/bin/bun ]; then
+    echo '[SETUP] Installing bun...'
+    apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1
+    curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1
+    echo '[SETUP] bun installed.'
+  fi
+  export PATH=/root/.bun/bin:\$PATH
+
+  # REI is a Node program. Run under Bun, a pipeline stage it had finished was never reaped
+  # (find left <defunct>), REI's command timeout never fired, and a task hung for 20 minutes;
+  # the model also found no real \`node\` to verify with. Node is cached in the bun volume.
+  NODE_DIR=/root/.bun/node-$NODE_VERSION
+  if [ ! -x \$NODE_DIR/bin/node ]; then
+    echo '[SETUP] Installing Node $NODE_VERSION...'
+    mkdir -p \$NODE_DIR
+    curl -fsSL https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-x64.tar.gz | tar -xz -C \$NODE_DIR --strip-components=1
+  fi
+  export PATH=\$NODE_DIR/bin:\$PATH
+
+  # Install rei-bench dependencies (fast if node_modules exists from bind mount)
+  cd /rei-bench && bun install --frozen-lockfile 2>/dev/null || bun install 2>/dev/null
+
+  # rei/node_modules is shadowed by the rei-node-modules-linux volume (see the volume note
+  # above) — install into it directly so native addons (sharp, etc.) are real linux-x64
+  # binaries, not whatever the host built. Fast no-op after the first run since the volume
+  # persists. The rei repo is bind-mounted and uses npm, so a bun.lock written here lands in it
+  # as a stray file; bun writes one even with --no-save, so it is removed unless it was already
+  # there. Subshell so the cwd stays /rei-bench for the harness below.
+  (cd /rei && if [ -f bun.lock ]; then bun install 2>&1 | tail -5; \
+    else bun install 2>&1 | tail -5; rm -f bun.lock; fi)
+"
+
+if [ "${OFFLINE:-0}" = "1" ]; then
+  source "$REI_BENCH_DIR/scripts/offline-network.sh"
+  FIRST_ID=$(python3 -c "import json; print(json.load(open('${TASK_FILES[0]}'))['id'])")
+  FIRST_IMAGE="${REGISTRY}.${FIRST_ID}:latest"
+  echo "[INFO] Preparing the cache with internet, once, before the offline tasks..."
+  docker run --init --rm --platform linux/amd64 $VOLUME_ARGS "$FIRST_IMAGE" bash -c "$SETUP_SCRIPT" \
+    || { echo "[ERROR] Setup failed."; exit 1; }
+  start_offline_network
+  trap stop_offline_network EXIT
+  DOCKER_NETWORK_ARGS="--network $OFFLINE_NETWORK --add-host=host.docker.internal:$HOST_RELAY_IP"
+  [ "$MAC_HOST" != ".local" ] && DOCKER_NETWORK_ARGS="$DOCKER_NETWORK_ARGS --add-host=${MAC_HOST}:$HOST_RELAY_IP"
+  assert_offline "$FIRST_IMAGE" "$DOCKER_NETWORK_ARGS"
+fi
+
 # Determine results directory on the host to check for cached results.
 # --print-output-dir emits the path last, but banners (e.g. the telemetry notice)
 # may precede it on stdout, so keep only the final line.
-RESULTS_DIR=$(bun run src/index.ts --print-output-dir "$TARGET" $EXTRA_ARGS 2>/dev/null | tail -1 | tr -d '\r' || true)
+RESULTS_DIR=$(node src/index.ts --print-output-dir "$TARGET" $EXTRA_ARGS 2>/dev/null | tail -1 | tr -d '\r' || true)
 
 echo "========================================================"
 echo "[INFO] SWE-bench Runner — $TOTAL tasks queued"
@@ -206,47 +277,24 @@ for task_file in "${TASK_FILES[@]}"; do
 
     # Run container and tee output to a temp file so we can extract the results dir
     LOGFILE=$(mktemp /tmp/rei-bench-log.XXXXXX)
-    docker run --init -it --rm --platform linux/amd64 $DOCKER_NETWORK_ARGS \
+    docker run --init $TTY_ARGS --rm --platform linux/amd64 $DOCKER_NETWORK_ARGS \
       $ENV_ARGS $LOCAL_PROVIDER_ENV_ARGS \
-      -v "$REI_BENCH_DIR:/rei-bench:z" \
-      -v "$REI_DIR:/rei:z" \
-      -v "rei-node-modules-linux:/rei/node_modules" \
-      -v "rei-bench-bun-cache:/root/.bun" \
+      $VOLUME_ARGS \
       "$IMAGE" \
       bash -c "
-        set -e
-
-        # Install unzip + bun (cached after first run via volume)
-        if [ ! -f /root/.bun/bin/bun ]; then
-          echo '[SETUP] Installing bun...'
-          apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1
-          curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1
-          echo '[SETUP] bun installed.'
-        fi
-        export PATH=/root/.bun/bin:\$PATH
-
-        # Ensure unzip is available (bun cache might exist from a previous run but unzip might not be in this container)
-        which unzip >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1; }
-
-        # Install rei-bench dependencies (fast if node_modules exists from bind mount)
-        cd /rei-bench && bun install --frozen-lockfile 2>/dev/null || bun install 2>/dev/null
-
-        # rei/node_modules is shadowed by the rei-node-modules-linux volume (see comment
-        # above the docker run invocation) — install into it directly so native addons
-        # (sharp, etc.) are real linux-x64 binaries, not whatever the host built. Fast
-        # no-op after the first run since the volume persists. Subshell so it doesn't
-        # change the cwd out from under the bun run src/index.ts call below (relative
-        # path, expects /rei-bench).
-        (cd /rei && bun install 2>&1 | tail -5)
+        $SETUP_SCRIPT
 
         # Activate the SWE-bench testbed conda environment so 'python' resolves
         # to the correct version (e.g. Python 3.6 for Django, 3.8+ for Sphinx)
         source /opt/miniconda3/etc/profile.d/conda.sh
         conda activate testbed
 
+        # The image's clone holds the upstream fix in newer commits (see the script).
+        bash /rei-bench/scripts/strip-future-history.sh /testbed || exit 1
+
         # Run the benchmark
         RC=0
-        bun run src/index.ts $REL_TASK_FILE $EXTRA_ARGS || RC=\$?
+        node src/index.ts $REL_TASK_FILE $EXTRA_ARGS || RC=\$?
 
         # The container runs as root, so everything it writes into the bind-mounted
         # results dir lands root-owned and the host-side steps below (attempt renames,
@@ -275,6 +323,11 @@ for task_file in "${TASK_FILES[@]}"; do
     if [ -n "$RESULTS_DIR" ]; then
       mv "$RESULTS_DIR/results-${TASK_ID}.json" "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || true
       mv "$RESULTS_DIR/transcript-${TASK_ID}.json" "$RESULTS_DIR/transcript-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || true
+
+      # Score the attempt as SWE-bench does, in a fresh container (see scripts/swe-eval.sh).
+      if [ -f "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" ]; then
+        bash "$REI_BENCH_DIR/scripts/swe-eval.sh" "$task_file" "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" || true
+      fi
 
       # Check if this attempt succeeded
       JUDGE_SCORE=$(python3 -c "import json, sys; r=json.load(open(sys.argv[1], 'r')); print(r.get('judgeScore', 0))" "$RESULTS_DIR/results-${TASK_ID}-attempt${ATTEMPT}.json" 2>/dev/null || echo "0")
